@@ -7,7 +7,7 @@ object Form1: TForm1
   Margins.Bottom = 5
   Caption = 
     '2009 Maltsev-Lakatta model of SA node cell with temperature depe' +
-    'ndence, v2026-11-16'
+    'ndence, v2026-12-14'
   ClientHeight = 793
   ClientWidth = 1918
   Color = clBtnFace
@@ -140,15 +140,17 @@ object Form1: TForm1
     Margins.Bottom = 5
     Lines.Strings = (
       'Duration_ms = 15000'
+      'Timestep_ms = 0.01'
       'CL_Analysis_start_ms = 10000'
+      'CL_Analysis_end_ms = 15000'
+      'Donor_start_ms = 10000'
+      'Donor_end_ms = 15000'
       'OutputSampling_ms = 1'
-      ''
-      '// temperature range'
       'T_Delta = 0.7'
-      ''
-      '// Initial jmin and jup values'
       'jupMin0 = 0.0023495'
       'jupMax0 = 0.0051748')
+    ScrollBars = ssBoth
+    WordWrap = False
     TabOrder = 2
   end
   object Memo4: TMemo
@@ -163,7 +165,7 @@ object Form1: TForm1
     ScrollBars = ssVertical
     TabOrder = 3
   end
-  object Memo3: TMemo
+  object Memo3: TRichEdit
     Left = 1019
     Top = 56
     Width = 902

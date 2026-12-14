@@ -4,7 +4,7 @@ interface
 
 uses
   Winapi.Windows, Winapi.Messages, System.SysUtils, System.Variants, System.Classes, Vcl.Graphics,
-  Vcl.Controls, Vcl.Forms, Vcl.Dialogs, Vcl.StdCtrls,
+  Vcl.Controls, Vcl.Forms, Vcl.Dialogs, Vcl.StdCtrls, Vcl.ComCtrls,
   Math, VclTee.TeeGDIPlus, VCLTee.TeEngine, VCLTee.Series, Vcl.ExtCtrls,
   VCLTee.TeeProcs, VCLTee.Chart, Vcl.Clipbrd,
   StrUtils,
@@ -19,7 +19,7 @@ type
     Memo2: TMemo;
     Memo4: TMemo;
     Label4: TLabel;
-    Memo3: TMemo;
+    Memo3: TRichEdit;
     Label5: TLabel;
     Input: TLabel;
     GroupBox1: TGroupBox;
@@ -67,6 +67,7 @@ type
 
 var
   Form1: TForm1;
+
 
 implementation
 
@@ -315,10 +316,12 @@ arX, arY: array of double;
 
 var
 time_now,
-CL_Analysis_start_ms,
+CL_Analysis_start_ms, CL_Analysis_end_ms,
 OutputSampling_ms,
 dT10, //    T  in 10-degree units
 HeatDriver: double;
+// Observational copies of the exact bounds used in this integration tick.
+var jupMin_used, jupMax_used: Double;
 Sensitivity_boo: boolean; // sensitivity analysis
 Sens_step: integer;
 CLcount:integer; // number of CL intervals accumulated
@@ -356,6 +359,30 @@ dT_dynamic_boo: boolean; //  simulations with oscillating temperature
 dT_mean_last_cycle: double; // mean temperature during last cycle (calculated)
 
 
+
+type
+  TN4Cycle = record
+    OpenMs, CloseMs, MeanC, MinC, MaxC: Double;
+    Samples: Integer;
+    Accepted, Qualified: Boolean;
+  end;
+var
+  N4RunTicks, N4StartTick, N4EndTick: Integer;
+  N4GridStart, N4GridEnd, N4GridRunEnd: Double;
+  N4Events: array of Double;
+  N4Cycles: array of TN4Cycle;
+  N4LateCount, N4FullCount, N4CycleTicks, N4WindowTicks: Integer;
+  N4CycleSum, N4CycleMin, N4CycleMax, N4WindowSum: Double;
+  N4WindowMin, N4WindowMax, N4WindowFirstSample, N4WindowLastSample: Double;
+  N4Mean, N4MeanOpen, N4MeanClose: Double;
+  N4MeanTicks: Integer;
+  N4Method: string;
+  N4PairMethod: string;
+  N4PairOpen, N4PairClose, N4PairMean: Double;
+  N4PairTicks: Integer;
+  N4DonorStartMs: Double = -1;
+  N4DonorEndMs: Double = -1;
+  N4DonorStartTick, N4DonorEndTick, N4AssessmentCount: Integer;
 
 // ================ NUMERICAL MODEL PROCEDURES ===============================
 
@@ -734,22 +761,170 @@ Procedure GeneratePlots;
             SamplingCount:=0; // zeroing sampling counter
               FLS[1].AddXY(time_now,Vm);   // Vm
               FLS[2].AddXY(time_now,1000*jup); // Jup in mM/s, in ML model it is mM/ms
-              FLS[3].AddXY(time_now, T_Delta*HeatDriver); // dynamic temperature change
+              FLS[3].AddXY(time_now, 10*dT10); // dynamic temperature change
               FLS[4].AddXY(time_now, ICaL);
               FLS[5].AddXY(time_now, INCX);
               FLS[6].AddXY(time_now, I_f);
               FLS[7].AddXY(time_now, IKr);
               FLS[8].AddXY(time_now, Casub);
+              FLS[9].AddXY(time_now, HeatDriver);
+              FLS[10].AddXY(time_now, 1000*jupMin_used);
+              FLS[11].AddXY(time_now, 1000*jupMax_used);
+              FLS[12].AddXY(time_now, 1000*(jupMax_used-jupMin_used));
          end;   // sampling trigger
        end; // if fplot
 
 
 
 ////////////////////////////////////////////
+procedure ValidateNormalizationBounds(const LowerBound, UpperBound: Double);
+const RelativeSpanResolution = 16 * 2.2204460492503130808472633361816e-16; // 16 * binary64 epsilon
+var Span, Scale: Double;
+begin
+  if IsNan(LowerBound) or IsInfinite(LowerBound) or
+     IsNan(UpperBound) or IsInfinite(UpperBound) or (UpperBound <= LowerBound) then
+    raise EArgumentException.Create('Invalid normalization bounds: finite minimum < maximum required');
+  // Opposite signs can overflow subtraction. Reject the rounded limit too:
+  // this conservative edge check executes BEFORE forming UpperBound-LowerBound.
+  if (LowerBound < 0) and (UpperBound > 0) then
+    if UpperBound >= MaxDouble + LowerBound then
+      raise EArgumentException.Create('Normalization span overflow risk');
+  Span:=UpperBound-LowerBound;
+  if IsNan(Span) or IsInfinite(Span) or (Span <= 0) then
+    raise EArgumentException.Create('Normalization span must be finite and positive');
+  Scale:=Max(Abs(LowerBound),Abs(UpperBound));
+  // Dimensionless FP-resolution criterion; no absolute/physical span floor.
+  // Division avoids underflow of epsilon*Scale for very small finite bounds.
+  if Span/Scale <= RelativeSpanResolution then
+    raise EArgumentException.Create('Normalization span is unresolved: span/scale must exceed 16*binary64 epsilon');
+end;
+
+procedure RequireFiniteWorking(const Value: Double; const ValueName: string);
+begin
+  if IsNan(Value) or IsInfinite(Value) then
+    raise EArgumentException.Create('Nonfinite simulation value: '+ValueName);
+end;
+
+function ReadFiniteInput(const TextValue, FieldName: string): Double;
+begin
+  if not TryStrToFloat(TextValue, Result) then
+    raise EArgumentException.Create('Invalid '+FieldName);
+  if IsNan(Result) or IsInfinite(Result) then
+    raise EArgumentException.Create(FieldName+' must be finite');
+end;
+
+// Grid authority: positive native ms inputs must be within FOUR binary64 ULPs
+// of Round(request/dt)*dt. This is representation alignment, not a time epsilon.
+function N4ULP(const X: Double): Double;
+var B: UInt64; Y: Double;
+begin
+  Move(X,B,SizeOf(B)); Inc(B); Move(B,Y,SizeOf(Y)); Result:=Y-X;
+end;
+
+function N4RequestedTick(const X: Double; const Name: string): Integer;
+var NativeBound, Allowed, Q: Double;
+begin
+  if IsNan(X) or IsInfinite(X) or (X<0) then raise EArgumentException.Create(Name+' must be finite and nonnegative');
+  Q:=X/deltatime;
+  if (Q>MaxInt) then raise EArgumentException.Create(Name+' exceeds native tick range');
+  Result:=Round(Q); NativeBound:=Result*deltatime;
+  Allowed:=4*Max(N4ULP(X),N4ULP(NativeBound));
+  if Abs(X-NativeBound)>Allowed then raise EArgumentException.Create(Name+' must align to native grid within 4 binary64 ULPs');
+end;
+
+procedure N4ConfigureGrid;
+var AssessmentStart, AssessmentEnd: Double;
+begin
+  N4RunTicks:=N4RequestedTick(duration,'Duration_ms');
+  N4StartTick:=N4RequestedTick(CL_Analysis_start_ms,'CL_Analysis_start_ms');
+  N4EndTick:=N4RequestedTick(CL_Analysis_end_ms,'CL_Analysis_end_ms');
+  if (N4RunTicks<1) or (N4StartTick>=N4EndTick) or (N4EndTick>N4RunTicks) then
+    raise EArgumentException.Create('Analysis ticks must satisfy 0 <= start < end <= run ticks');
+  N4GridStart:=N4StartTick*deltatime; N4GridEnd:=N4EndTick*deltatime;
+  N4GridRunEnd:=N4RunTicks*deltatime;
+  AssessmentStart:=N4DonorStartMs; AssessmentEnd:=N4DonorEndMs;
+  if AssessmentStart<0 then AssessmentStart:=CL_Analysis_start_ms;
+  if AssessmentEnd<0 then AssessmentEnd:=CL_Analysis_end_ms;
+  N4DonorStartTick:=N4RequestedTick(AssessmentStart,'Donor_start_ms');
+  N4DonorEndTick:=N4RequestedTick(AssessmentEnd,'Donor_end_ms');
+  if (N4DonorStartTick>=N4DonorEndTick) or (N4DonorEndTick>N4RunTicks) then
+    raise EArgumentException.Create('Donor assessment ticks must satisfy 0 <= start < end <= run ticks');
+end;
+
+function N4APInWindow(const NativeTime: Double): Boolean;
+var Tick: Integer;
+begin
+  Tick:=Round(NativeTime/deltatime);
+  Result:=(Tick>=N4StartTick) and (Tick<=N4EndTick);
+end;
+
+function N4TemperatureInWindow(const NativeTime: Double): Boolean;
+var Tick: Integer;
+begin
+  Tick:=Round(NativeTime/deltatime);
+  Result:=(Tick>N4StartTick) and (Tick<=N4EndTick);
+end;
+
+procedure ParseMemoInputs(const Lines: TStrings);
+const
+  Keys: array[0..9] of string = ('Duration_ms', 'Timestep_ms',
+    'CL_Analysis_start_ms', 'CL_Analysis_end_ms', 'Donor_start_ms',
+    'Donor_end_ms', 'OutputSampling_ms', 'T_Delta', 'jupMin0', 'jupMax0');
+var
+  I, J, KeyIndex, EqualsAt, CommentAt: Integer;
+  S, Key, ValueText: string;
+  X: Double;
+  Seen: array[0..9] of Boolean;
+  InputFormat: TFormatSettings;
+  procedure InputError(const Detail: string);
+  begin
+    raise EArgumentException.CreateFmt('Memo2 line %d: %s', [I+1, Detail]);
+  end;
+begin
+  FillChar(Seen, SizeOf(Seen), 0);
+  InputFormat:=FormatSettings; InputFormat.DecimalSeparator:='.';
+  InputFormat.ThousandSeparator:=#0;
+  for I:=0 to Lines.Count-1 do
+  begin
+    S:=Trim(Lines[I]);
+    CommentAt:=Pos('//', S);
+    if CommentAt>0 then S:=Trim(Copy(S, 1, CommentAt-1));
+    if S='' then Continue;
+    EqualsAt:=Pos('=', S);
+    if (EqualsAt<=1) or (Pos('=', Copy(S, EqualsAt+1, MaxInt))>0) then
+      InputError('expected exactly one identifier = finite number; comments start //');
+    Key:=Trim(Copy(S, 1, EqualsAt-1));
+    ValueText:=Trim(Copy(S, EqualsAt+1, MaxInt));
+    KeyIndex:=-1;
+    for J:=Low(Keys) to High(Keys) do
+      if SameText(Key, Keys[J]) then begin KeyIndex:=J; Break; end;
+    if KeyIndex<0 then InputError('unknown identifier "'+Key+'"');
+    if Seen[KeyIndex] then InputError('duplicate identifier "'+Keys[KeyIndex]+'"');
+    if ValueText='' then InputError('missing numeric value for '+Keys[KeyIndex]);
+    if not TryStrToFloat(ValueText, X, InputFormat) then
+      InputError('invalid decimal-point number for '+Keys[KeyIndex]);
+    if IsNan(X) or IsInfinite(X) then InputError(Keys[KeyIndex]+' must be finite');
+    if (KeyIndex in [3,4,5]) and (X<0) then
+      InputError(Keys[KeyIndex]+' must be nonnegative');
+    Seen[KeyIndex]:=True;
+    case KeyIndex of
+      0: duration:=X;
+      1: deltatime:=X;
+      2: CL_Analysis_start_ms:=X;
+      3: CL_Analysis_end_ms:=X;
+      4: N4DonorStartMs:=X;
+      5: N4DonorEndMs:=X;
+      6: OutputSampling_ms:=X;
+      7: T_Delta:=X;
+      8: jupMin0:=X;
+      9: jupMax0:=X;
+    end;
+  end;
+end;
+
 procedure Set_Simulation_Parameters;
+const MaxIntegrationStepMs: Double = 0.01;
 var i:integer;
-s, s1: string;
-x: double;
 Q10: double;
 begin
 
@@ -760,7 +935,8 @@ begin
   SamplingCount:=0;  // sampling counter
 
 // CL analysis timing
-CL_Analysis_start_ms:= 10000;
+CL_Analysis_start_ms:= 10000; CL_Analysis_end_ms:=-1;
+N4DonorStartMs:=-1; N4DonorEndMs:=-1; // optional assessment inherits analysis
 
 // temperature settings
 T_Delta := 0.7; // deafult temperature change over the cycle
@@ -773,32 +949,23 @@ jupMax0 := 0.0051748;
 with Form1 do
     begin
        // read customized parameters from memo2
-        for I := 0 to Memo2.Lines.Count -1 do
-        begin
-         s:= Memo2.Lines[i];
-         if s<>'' then
-         if s[1]<>'/' then
-         begin
-         s1:= CharStr('=', s, 2);
-         s1:= trim(s1);
-          if TryStrToFloat(s1, x) then
-           begin
+        ParseMemoInputs(Memo2.Lines);
 
-             if ContainsText(s,'Duration_ms') then duration:= x else
-             if ContainsText(s,'CL_Analysis_start_ms') then CL_Analysis_start_ms:= x else
-             if ContainsText(s,'OutputSampling_ms') then OutputSampling_ms:= x else
+       if CL_Analysis_end_ms=-1 then CL_Analysis_end_ms:=duration;
 
-             if ContainsText(s,'T_Delta') then T_Delta:= x else
-             if ContainsText(s,'jupMin0') then jupMin0:= x else
-             if ContainsText(s,'jupMax0') then jupMax0:= x else
-           end;
-         end;
-        end;
-
+       ValidateNormalizationBounds(jupMin0, jupMax0);
+       if jupMin0<0 then raise EArgumentException.Create('Initial normalization requires 0 <= jupMin0 < jupMax0');
        jupMin0_ini:= jupMin0;
        jupMax0_ini:= jupMax0;
 
 
+  if (deltatime<=0) or (deltatime>MaxIntegrationStepMs) then raise EArgumentException.Create('Timestep_ms must be in (0,0.01] for approved refinement only');
+  if (duration < deltatime) or (duration/deltatime > MaxInt) then
+    raise EArgumentException.Create('Duration must contain 1..MaxInt integration ticks');
+  if (OutputSampling_ms < deltatime) or (OutputSampling_ms/deltatime > MaxInt) then
+    raise EArgumentException.Create('Output sampling must contain 1..MaxInt ticks');
+  N4ConfigureGrid;
+  if T_Delta < 0 then raise EArgumentException.Create('T_Delta must be nonnegative');
   OutputSampling:= round(OutputSampling_ms/deltatime); // sampling ratio
 
       // default = fixed temperature, i.e. all Q10 = 1
@@ -816,7 +983,12 @@ with Form1 do
           for i:=0 to checklistbox1.Items.Count -1 do
           if checklistbox1.Checked[i] then
           begin
-           Q10:=  StrToFloat(Memo1.Lines[i]);
+           if (i >= Memo1.Lines.Count) then
+             raise EArgumentException.Create('Missing selected Q10');
+           if not TryStrToFloat(Memo1.Lines[i], Q10) then
+             raise EArgumentException.Create('Invalid Q10');
+           if IsNan(Q10) or IsInfinite(Q10) or (Q10 <= 0) then
+             raise EArgumentException.Create('Q10 must be finite and positive');
                case i of
                 0: Q10_gCaL:=Q10;
                 1: Q10_SERCA:= Q10;
@@ -834,28 +1006,177 @@ with Form1 do
          if CheckBox12.Checked then
          begin
       //     Pup:=	0.012	;// mM/ms in ML model 2009
-          Pup:= StrToFloat(Edit15.Text)/1000;
+          Pup:= ReadFiniteInput(Edit15.Text, 'Pup')/1000;
          end;
 
       // custom gCaL, Maximum ICaL conductance?
          if CheckBox2.Checked then
          begin
       //     gCaL:=	0.464	;// nS/pF in ML model 2009
-          gCaL:= StrToFloat(Edit2.Text);
+          gCaL:= ReadFiniteInput(Edit2.Text, 'gCaL');
          end;
+      if (Pup < 0) or (gCaL < 0) then
+        raise EArgumentException.Create('Pup and gCaL must be nonnegative');
     end; // with Form1
 
 end; // proc
 
 
 
+procedure N4Reset;
+begin
+  N4ConfigureGrid;
+  N4Events:=nil; N4Cycles:=nil; N4LateCount:=0; N4FullCount:=0;
+  N4AssessmentCount:=0;
+  N4CycleTicks:=0; N4WindowTicks:=0; N4CycleSum:=0; N4WindowSum:=0;
+  N4CycleMin:=MaxDouble; N4CycleMax:=-MaxDouble;
+  N4WindowMin:=MaxDouble; N4WindowMax:=-MaxDouble;
+  N4WindowFirstSample:=-1; N4WindowLastSample:=-1;
+  N4Mean:=0; N4MeanOpen:=-1; N4MeanClose:=-1; N4MeanTicks:=0; N4Method:='undefined-no-window-samples';
+end;
+
+// Observe assigned 10*dT10 on each native tick, BEFORE AP bound updates.
+// A cycle owns (open,close]; fallback owns (analysis_start,analysis_end].
+procedure N4Observe(const T, TC: Double; const Crossing: Boolean);
+var N: Integer; C: TN4Cycle;
+begin
+  Inc(N4CycleTicks); N4CycleSum:=N4CycleSum+TC;
+  N4CycleMin:=Min(N4CycleMin,TC); N4CycleMax:=Max(N4CycleMax,TC);
+  if N4TemperatureInWindow(T) then begin
+    if N4WindowTicks=0 then N4WindowFirstSample:=T;
+    N4WindowLastSample:=T; Inc(N4WindowTicks); N4WindowSum:=N4WindowSum+TC;
+    N4WindowMin:=Min(N4WindowMin,TC); N4WindowMax:=Max(N4WindowMax,TC);
+  end;
+  if not Crossing then Exit;
+  N:=Length(N4Events);
+  if N4APInWindow(T) then Inc(N4LateCount);
+  if N>0 then begin
+    C.OpenMs:=N4Events[N-1]; C.CloseMs:=T;
+    C.Samples:=N4CycleTicks; C.MeanC:=N4CycleSum/N4CycleTicks;
+    C.MinC:=N4CycleMin; C.MaxC:=N4CycleMax;
+    C.Accepted:=N4APInWindow(C.OpenMs) and N4APInWindow(T);
+    if (Round(C.OpenMs/deltatime)>=N4DonorStartTick) and
+       (Round(T/deltatime)<=N4DonorEndTick) then Inc(N4AssessmentCount);
+    C.Qualified:=(Abs(C.MinC)<=0.05*T_Delta) and
+      (Abs(C.MaxC-T_Delta)<=0.05*T_Delta) and
+      (Abs((C.MaxC-C.MinC)-T_Delta)<=0.05*T_Delta);
+    SetLength(N4Cycles,N); N4Cycles[N-1]:=C;
+    if C.Accepted then begin
+      Inc(N4FullCount); N4Mean:=C.MeanC; N4MeanTicks:=C.Samples;
+      N4MeanOpen:=C.OpenMs; N4MeanClose:=C.CloseMs;
+      N4Method:='last-full-cycle-right-end';
+    end;
+  end;
+  SetLength(N4Events,N+1); N4Events[N]:=T;
+  // Reset on EVERY crossing, not merely accepted late intervals.
+  N4CycleTicks:=0; N4CycleSum:=0; N4CycleMin:=MaxDouble; N4CycleMax:=-MaxDouble;
+end;
+
+procedure N4Finish;
+begin
+  if (N4FullCount=0) and (N4WindowTicks>0) then begin
+    N4Mean:=N4WindowSum/N4WindowTicks; N4MeanTicks:=N4WindowTicks;
+    N4MeanOpen:=N4GridStart; N4MeanClose:=N4GridEnd;
+    N4Method:='late-window-right-end-fallback';
+  end;
+  if N4MeanTicks=0 then raise EArgumentException.Create('Analysis window contains no native right-end temperature samples');
+  // A quiet-window mean is diagnostic only, never a matched receiver input.
+  if N4FullCount>0 then dT_mean_last_cycle:=N4Mean;
+end;
+
+function N4MatchingDecision: string;
+begin
+  Result:='not-requested';
+  if Form1.RadioGroup1.ItemIndex<>1 then Exit;
+  if N4PairTicks>0 then begin Result:='eligible'; Exit; end;
+  if N4FullCount=0 then Result:='skipped-no-complete-calibration-cycle'
+  else if N4AssessmentCount=0 then Result:='skipped-no-complete-assessment-cycle'
+  else Result:='eligible';
+end;
+
+// Report-only count of existing native crossing events in CLOSED assessment ticks.
+function N4ObservationAPCount: Integer;
+var K, Tick: Integer;
+begin
+  Result:=0;
+  for K:=0 to High(N4Events) do
+  begin
+    Tick:=Round(N4Events[K]/deltatime);
+    if (Tick>=N4DonorStartTick) and (Tick<=N4DonorEndTick) then Inc(Result);
+  end;
+end;
+
+function N4Metadata: string;
+var FirstAP, LastAP, Terminal, Drift, FirstCL, LastCL, EventsText: string;
+    K: Integer;
+begin
+  FirstAP:='ND'; LastAP:='ND'; Terminal:=FloatToStr(duration);
+  if Length(N4Events)>0 then begin
+    FirstAP:=FloatToStr(N4Events[0]); LastAP:=FloatToStr(N4Events[High(N4Events)]);
+    Terminal:=FloatToStr(N4GridRunEnd-N4Events[High(N4Events)]);
+  end;
+  FirstCL:='ND'; LastCL:='ND'; Drift:='ND';
+  for K:=0 to High(N4Cycles) do if N4Cycles[K].Accepted then begin
+    if FirstCL='ND' then FirstCL:=FloatToStr(N4Cycles[K].CloseMs-N4Cycles[K].OpenMs);
+    LastCL:=FloatToStr(N4Cycles[K].CloseMs-N4Cycles[K].OpenMs);
+  end;
+  if N4FullCount>1 then Drift:=FloatToStr(StrToFloat(LastCL)-StrToFloat(FirstCL));
+  EventsText:='';
+  for K:=0 to High(N4Events) do begin
+    if K>0 then EventsText:=EventsText+',';
+    EventsText:=EventsText+FloatToStrF(N4Events[K],ffGeneral,17,0);
+  end;
+  Result:=#9+'AP_events_ms='+EventsText+#9+'CL_end_ms='+FloatToStr(CL_Analysis_end_ms)+#9+'AP_total='+IntToStr(Length(N4Events))+
+    #9+'AP_late='+IntToStr(N4LateCount)+#9+'full_late_intervals='+IntToStr(N4FullCount)+
+    #9+'AP_first_ms='+FirstAP+#9+'AP_last_ms='+LastAP+#9+'terminal_silence_ms='+Terminal+
+    #9+'late_CL_first_ms='+FirstCL+#9+'late_CL_last_ms='+LastCL+#9+'late_CL_drift_ms='+Drift+
+    #9+'finite_window_crossing_rate_Hz='+FloatToStr(1000*N4LateCount/(N4GridEnd-N4GridStart))+
+    #9+'observation_start_ms='+FloatToStr(N4DonorStartTick*deltatime)+
+    #9+'observation_end_ms='+FloatToStr(N4DonorEndTick*deltatime)+
+    #9+'observation_AP_count='+IntToStr(N4ObservationAPCount)+
+    #9+'observation_count_rate_Hz='+FloatToStr(1000*N4ObservationAPCount/
+      ((N4DonorEndTick-N4DonorStartTick)*deltatime))+
+    #9+'match_decision='+N4MatchingDecision+
+    #9+'donor_assessment_complete_interval_count='+IntToStr(N4AssessmentCount)+
+    #9+'Tmean_method='+N4Method+#9+'Tmean_open_ms='+FloatToStr(N4MeanOpen)+
+    #9+'Tmean_close_ms='+FloatToStr(N4MeanClose)+#9+'Tmean_samples='+IntToStr(N4MeanTicks)+
+    #9+'Tmean_actual_C='+FloatToStr(N4Mean)+#9+'pair_match_method='+N4PairMethod+
+    #9+'pair_match_open_ms='+FloatToStr(N4PairOpen)+#9+'pair_match_close_ms='+FloatToStr(N4PairClose)+
+    #9+'pair_match_samples='+IntToStr(N4PairTicks)+#9+'pair_match_mean_C='+FloatToStr(N4PairMean);
+end;
+
+function RunMetadata: string;
+var K: Integer; Selected, AppliedMode: string;
+begin
+  Selected:='';
+  for K:=0 to Form1.CheckListBox1.Count-1 do
+    if Form1.CheckListBox1.Checked[K] then Selected:=Selected+'1' else Selected:=Selected+'0';
+  if dT_fixed_boo then AppliedMode:='constant' else AppliedMode:='dynamic';
+  Result:=#9+'Pup_mM_s='+FloatToStr(1000*Pup)+#9+'gCaL_actual='+FloatToStr(gCaL)+
+    #9+'Q10_selected='+Selected+#9+'Q10='+
+    FloatToStr(Q10_gCaL)+','+FloatToStr(Q10_SERCA)+','+FloatToStr(Q10_NCX)+','+
+    FloatToStr(Q10_gh)+','+FloatToStr(Q10_gKr)+','+FloatToStr(Q10_IKr_act)+','+
+    FloatToStr(Q10_IKr_deact)+','+FloatToStr(Q10_IKr_inact)+','+FloatToStr(Q10_IKr_recov)+
+    #9+'mode='+AppliedMode+#9+'requested_mode='+IntToStr(Form1.RadioGroup1.ItemIndex)+
+    #9+'fixed_C='+FloatToStr(dT_fixed)+#9+'source=GUI-20261214'+
+    #9+'build=Delphi'+FloatToStr(CompilerVersion)+
+     {$IFDEF WIN64}'-Win64'{$ELSE}'-Win32'{$ENDIF}+#9+'IC=Table1+legacy-zero-working'+
+    #9+'jupMin0_initial_mM_ms='+FloatToStr(jupMin0_ini)+
+     #9+'jupMax0_initial_mM_ms='+FloatToStr(jupMax0_ini)+
+     #9+'T_Delta_C='+FloatToStr(T_Delta)+
+     #9+'dt_ms='+FloatToStr(deltatime)+#9+'duration_ms='+FloatToStr(duration)+
+    #9+'CL_start_ms='+FloatToStr(CL_Analysis_start_ms)+
+    #9+'CL_rule=upcross0-both-endpoints-in-closed-late-window'+
+    #9+'mean_rule=assigned-right-end-last-full-late-cycle-or-window-fallback'+N4Metadata;
+end;
+
 procedure PerformSimulation;
-var i,j:integer;         // for-loop index
+var i,j,LateCrossCount,LateTempCount:integer;         // for-loop index
 CL1: double;   // catch cycle length value
 jup_min, jup_max: double; // catch max min jup
 
    jminAr, jmaxAr, CrossAr, CLdataAr: array of double; // data arrays
-   dT10_SUM, x,y, Hz1, Mean1, SD1, SEM1: double; // results
+   LateTempSum, dT10_SUM, x,y, Hz1, Mean1, SD1, SEM1: double; // results
 
    s, dT_mean_last_cycle_STR,
    jupMin0_STR, jupMax0_STR,
@@ -875,8 +1196,10 @@ with Form1 do
 begin
    Set_Model_Parameters;
    Set_Initial_Values_Table1_in_2009JGP;
+   // Match deterministic legacy fresh-process working values; do not advance gates.
+   dT10:=0; ICaL:=0; ICaT:=0; IbCa:=0; INCX:=0;
    Set_Simulation_Parameters;
-   Spike_boo:=false;
+   Spike_boo:=false; N4Reset;
 
 
 // initite plots
@@ -896,6 +1219,10 @@ if checkbox1.Checked then
    AddNewName('I_f');
    AddNewName('IKr');
    AddNewName('Casub');
+   AddNewName('H (unclipped heat driver)');
+   AddNewName('jupMin_used_mM_per_s_before_AP_update');
+   AddNewName('jupMax_used_mM_per_s_before_AP_update');
+   AddNewName('jupSpan_used_mM_per_s_before_AP_update');
  end;
 
 
@@ -904,7 +1231,7 @@ if checkbox1.Checked then
    SpikeThreshold := 0;   // mV (upward crossing)
    lastSpikeTime := -1;   // ms (unset)
    CLsum := 0;
-   CLcount := 0;
+   CLcount := 0; LateCrossCount:=0; LateTempCount:=0; LateTempSum:=0;
 
 // initialize jup max and min search
 // each cycle  jup max and min will be found and set for heat driver for the next cycle
@@ -940,12 +1267,18 @@ if checkbox1.Checked then
 ///////////////// MODEL INTEGRATION LOOP START /////////////////////////////////
    for i:=1 to round(duration/deltatime) do
     BEGIN
+      jupMin_used:=jupMin0; jupMax_used:=jupMax0;
+      ValidateNormalizationBounds(jupMin0, jupMax0);
       Update_Ion_Concentrations;
+      RequireFiniteWorking(jup, 'jup');
+      RequireFiniteWorking(HeatDriver, 'HeatDriver');
 
    // set temperature each integration step
       if dT_fixed_boo then dT10:= dT_fixed/10
       else
       dT10:= T_Delta*HeatDriver/10; // /10 becuase Q10 is for 1 decade, 10 degrees
+
+      RequireFiniteWorking(10*dT10, 'assigned temperature (10*dT10)');
 
        dT10_SUM:= dT10_SUM + dT10;
        inc(cycle_ticks_count);
@@ -959,6 +1292,9 @@ if checkbox1.Checked then
       Vm := Vm + dVdt * deltatime;
 
       time_now:= i*deltatime;
+      if N4TemperatureInWindow(time_now) then begin Inc(LateTempCount); LateTempSum:=LateTempSum+10*dT10; end;
+
+      N4Observe(time_now,10*dT10,(Vm_prev<SpikeThreshold) and (Vm>=SpikeThreshold));
 
     // Check jup range each integration step
            if jup < jup_min then jup_min := jup;
@@ -967,8 +1303,9 @@ if checkbox1.Checked then
     // Cycle length detection from Vm upward threshold crossings
       if (Vm_prev < SpikeThreshold) and (Vm >= SpikeThreshold) then
         begin
+          if N4APInWindow(time_now) then Inc(LateCrossCount);
           if lastSpikeTime >= 0 then
-           If time_now> CL_Analysis_start_ms then  // collect data after steady-state is reached
+           If N4APInWindow(lastSpikeTime) and N4APInWindow(time_now) then
             begin
               CL1:= time_now - lastSpikeTime;
               CLsum := CLsum + CL1;
@@ -989,9 +1326,9 @@ if checkbox1.Checked then
 
 
                 dT_mean_last_cycle:=  10*dT10_SUM/cycle_ticks_count;
-                cycle_ticks_count:=0;
-                dT10_SUM:=0;
+
             end;
+          cycle_ticks_count:=0; dT10_SUM:=0;
           lastSpikeTime := time_now;
 
         // ajust heat index each cycle
@@ -1012,21 +1349,31 @@ if checkbox1.Checked then
 
 /////////////////  MODEL INTEGRATION LOOP END //////////////////////////////////
 
-  if dT_fixed_boo then dT_mean_last_cycle:= dT_fixed;
+  // Fail closed even when invalid retained bounds arise on the final tick.
+  ValidateNormalizationBounds(jupMin0, jupMax0);
+  RequireFiniteWorking(jup, 'jup');
+  RequireFiniteWorking(HeatDriver, 'HeatDriver');
+  RequireFiniteWorking(10*dT10, 'assigned temperature (10*dT10)');
+
+  if (CLcount=0) and (LateTempCount>0) then dT_mean_last_cycle:=LateTempSum/LateTempCount;
+  N4Finish;
 
 
+  // Initialize undefined report fields on every run.
+  SD1_STR:='ND'; SEM1_STR:='ND';
+  jupMin0_STR:='ND'; jupMax0_STR:='ND'; dT_mean_last_cycle_STR:='ND';
   // calculate statistics
   if CLcount>0 then   // if AP firing
      begin
       Mean1:= Mean(CLdataAr); Mean1_STR:=FloatToStrF(Mean1, FFgeneral, 8, 8);
       Hz1:= 1000/Mean1;  Hz1_STR:=FloatToStrF(Hz1, FFgeneral, 8, 8);
+         dT_mean_last_cycle_STR:=FloatToStrF(dT_mean_last_cycle, FFgeneral, 8, 8);
+         jupMin0_STR:=   FloatToStrF(jupMin0, ffgeneral, 8,8);
+         jupMax0_STR:=   FloatToStrF(jupMax0, ffgeneral, 8,8);
       if CLcount>1 then
         begin
          SD1:=  StdDev(CLdataAr); SD1_STR:=FloatToStrF(SD1, FFgeneral, 8, 8);
          SEM1:= SD1/Sqrt(CLcount); SEM1_STR:=FloatToStrF(SEM1, FFgeneral, 8, 8);
-         dT_mean_last_cycle_STR:=FloatToStrF(dT_mean_last_cycle, FFgeneral, 8, 8);
-         jupMin0_STR:=   FloatToStrF(jupMin0, ffgeneral, 8,8);
-         jupMax0_STR:=   FloatToStrF(jupMax0, ffgeneral, 8,8);
         end
         else
         begin   // SD is not defined for n=1
@@ -1037,16 +1384,16 @@ if checkbox1.Checked then
      else
      begin      // no AP firing
       Mean1_STR:='ND';
-      Hz1_STR:='0';
+      if LateCrossCount=0 then Hz1_STR:='0' else Hz1_STR:='ND';
       jupMin0_STR:='ND';
       jupMax0_STR:='ND';
-      dT_mean_last_cycle_STR:='ND'; // if no AP single cyle, it is not defined
+      dT_mean_last_cycle_STR:=FloatToStrF(dT_mean_last_cycle, FFgeneral, 8, 8); // defined fallback independent of AP intervals
      end;
 
 
 //append short report (append is important for sensetivity analyses)
 // gCaL, Hz, Mean, jupMin, jupMax
-if not Run_to_find_steady_sate_boo then  // skip report if this simulation run is just to find steady-state
+if True then // N4 retains every protocol leg
 begin
  memo3.Lines.Add(
      FloatToStrF(gCaL, ffgeneral, 8,8) + #9+
@@ -1054,7 +1401,7 @@ begin
      Mean1_STR + #9+
     jupMin0_STR + #9+
     jupMax0_STR + #9+
-    dT_mean_last_cycle_STR);
+    dT_mean_last_cycle_STR + RunMetadata);
 end;
 
 
@@ -1129,10 +1476,13 @@ end;
   else
   begin // no firing
          Memo4.Clear;
-         Memo4.Lines.Add('No AP firing');
+         if N4LateCount=0 then Memo4.Lines.Add('No upward 0-mV crossings in the finite analysis window')
+         else Memo4.Lines.Add('One late upward crossing: interval CL/rate ND');
   end;
 
 
+
+  Memo4.Lines.Add(N4Metadata);
 
 // clean temp data arrays
    CrossAr:= nil;
@@ -1149,6 +1499,7 @@ end;// proc
 
 procedure TForm1.Button1Click(Sender: TObject);   // DO simulations
 begin
+      N4PairMethod:='not-paired'; N4PairOpen:=-1; N4PairClose:=-1; N4PairMean:=0; N4PairTicks:=0;
       dT_fixed_boo:=false;
       Run_to_find_steady_sate_boo:=false;
       dT_dynamic_boo:=false;
@@ -1160,31 +1511,27 @@ begin
        2: dT_fixed_boo:=true; // run with dixed dT above the temperature in the original 2009 ML model
      End;
 
-       dT_fixed:= StrToFloat(edit1.Text);
+       dT_fixed:= ReadFiniteInput(edit1.Text, 'fixed temperature');
 
 // do first simulation
   PerformSimulation;
 
   if not Run_to_find_steady_sate_boo then exit;
 
-  if CLcount = 0 // of no AP firing exit here
-  then
-  begin
-   memo3.Lines.Add(
-     FloatToStrF(gCaL, ffgeneral, 8,8) + #9+
-    '0'  + #9+
-    'ND' + #9+
-    'ND' + #9+
-    'ND' + #9+
-    'ND');
-    exit;
+  // Experimental Delta T=0.7 C was measured in oscillating cells. A quiet
+  // donor plateau mean is not an experimentally supported matched temperature.
+  // Do not dispatch a constant receiver without a complete donor cycle.
+  if N4MatchingDecision<>'eligible' then begin
+    Memo4.Lines.Add('Automatic matched constant '+N4MatchingDecision);
+    Exit;
   end;
-
 
  // repeat simulations with dT set to steady-state with same parameters and settings
   Run_to_find_steady_sate_boo:=false;
   dT_fixed_boo:=true;
   dT_fixed:= dT_mean_last_cycle;
+  N4PairMethod:=N4Method; N4PairOpen:=N4MeanOpen; N4PairClose:=N4MeanClose;
+  N4PairTicks:=N4MeanTicks; N4PairMean:=N4Mean;
 
 // do second simulation with dT set to steady state
   PerformSimulation;
@@ -1205,26 +1552,35 @@ end;
 
 
 
-procedure TForm1.Button3Click(Sender: TObject);    // sensitivity analysis with gCaL varying
+procedure TForm1.Button3Click(Sender: TObject); // validated ascending sensitivity sweep
 begin
-memo3.Clear;
-Sensitivity_boo:= true;
-gCaL_start:= StrToFloat(edit12.Text);
-gCaL_end:=   StrToFloat(edit13.Text);
-gCaL_delta:=StrToFloat(edit14.Text);
-
- gCaL_now:=gCaL_start - gCaL_delta;
- Sens_step:=0;
-repeat
- inc(Sens_step);
- gCaL_now:=gCaL_now + gCaL_delta;
- Button1.Click;
-until gCaL_now>=  gCaL_end;
-
-Sensitivity_boo:= false;
-end;// proc
-
-
+  Sensitivity_boo:=False;
+  if not TryStrToFloat(Edit12.Text,gCaL_start) or
+     not TryStrToFloat(Edit13.Text,gCaL_end) or
+     not TryStrToFloat(Edit14.Text,gCaL_delta) then
+    raise EArgumentException.Create('Invalid numeric sweep input');
+  if IsNan(gCaL_start) or IsInfinite(gCaL_start) or
+     IsNan(gCaL_end) or IsInfinite(gCaL_end) or
+     IsNan(gCaL_delta) or IsInfinite(gCaL_delta) or
+     (gCaL_start < 0) or (gCaL_end < gCaL_start) or (gCaL_delta <= 0) then
+    raise EArgumentException.Create('Sweep requires finite 0 <= start <= end and positive step');
+  if (gCaL_start+gCaL_delta <= gCaL_start) or
+     ((gCaL_end-gCaL_start)/gCaL_delta > MaxInt-1) then
+    raise EArgumentException.Create('Sweep step cannot advance or sweep is too large');
+  Memo3.Clear;
+  Sensitivity_boo:=True;
+  try
+    gCaL_now:=gCaL_start-gCaL_delta;
+    Sens_step:=0;
+    repeat
+      Inc(Sens_step);
+      gCaL_now:=gCaL_now+gCaL_delta;
+      Button1Click(nil);
+    until gCaL_now >= gCaL_end;
+  finally
+    Sensitivity_boo:=False;
+  end;
+end;
 
 procedure TForm1.Button4Click(Sender: TObject);
 begin
@@ -1241,7 +1597,7 @@ begin
      for i_loop:=0 to checklistbox1.Items.Count -1 do
      begin
       checklistbox1.Checked[i_loop]:= true;
-      PerformSimulation;
+      Button1Click(nil);
       Application.ProcessMessages;
      end;
 end; // proc
@@ -1258,7 +1614,7 @@ begin
        for i:=0 to checklistbox1.Items.Count -1 do  checklistbox1.Checked[i] := false;
        Application.ProcessMessages;
       checklistbox1.Checked[i_loop]:= true;
-      PerformSimulation;
+      Button1Click(nil);
 //      Button1.Click;
       Application.ProcessMessages;
      end;
@@ -1292,6 +1648,9 @@ end;
 
 procedure TForm1.FormCreate(Sender: TObject);
 begin
+Memo2.WordWrap:=False; // logical numeric settings must not depend on widget width
+Memo3.PlainText:=True; Memo3.MaxLength:=MaxInt; Memo3.ScrollBars:=ssBoth;
+Memo3.WordWrap:=False; // retain complete long protocol records as physical lines
 Sensitivity_boo:= false;
 end;
 
